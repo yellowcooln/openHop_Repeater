@@ -106,8 +106,37 @@ def test_offline_wizard_browser(tmp_path):
             )
             shot("mobile")
             page.locator(".screen-mobile-page > .absolute.top-4 button").first.click()
-            page.wait_for_timeout(450)
+            page.wait_for_function("document.documentElement.classList.contains('dark')")
+            page.wait_for_function(
+                "document.getAnimations().every(a => a.playState !== 'running' || "
+                "a.effect?.getTiming().iterations === Infinity)"
+            )
             shot("mobile-dark")
+            # Measure the actual rendered unselected card, not just a theme class.
+            card = page.get_by_text("USB Connection", exact=True)
+            contrast = card.evaluate(r"""title => {
+                const rgb = value => value.match(/[\d.]+/g).map(Number);
+                function luminance(color) {
+                    const linear = color.slice(0,3).map(v => v / 255).map(
+                        v => v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
+                    return linear[0]*0.2126 + linear[1]*0.7152 + linear[2]*0.0722;
+                }
+                let bg = [255,255,255];
+                const ancestors = [];
+                for (let n=title; n; n=n.parentElement) ancestors.unshift(n);
+                for (const n of ancestors) {
+                    const c = rgb(getComputedStyle(n).backgroundColor);
+                    const a = c[3] ?? 1;
+                    bg = bg.map((x,i) => x*(1-a)+c[i]*a);
+                }
+                return [title, title.nextElementSibling].map(node => {
+                    const fg = luminance(rgb(getComputedStyle(node).color));
+                    const back = luminance(bg);
+                    return (Math.max(fg,back)+0.05)/(Math.min(fg,back)+0.05);
+                });
+            }""")
+            print("USB dark card contrast", contrast, flush=True)
+            assert min(contrast) >= 4.5
             page.set_viewport_size({"width": 1366, "height": 850})
             page.get_by_text("USB Connection", exact=True).click()
             click("Next")
@@ -134,6 +163,8 @@ def test_offline_wizard_browser(tmp_path):
             page.get_by_text(presets[0]["title"], exact=True).first.wait_for()
             titles = page.locator("body").inner_text()
             assert all(p["title"] in titles for p in presets)
+            page.wait_for_timeout(650)
+            shot("presets")
             print("all regional titles rendered", len(presets), flush=True)
             page.get_by_text(presets[0]["title"], exact=True).first.click()
             click("Next")
