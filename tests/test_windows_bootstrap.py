@@ -1,5 +1,6 @@
 """Windows host data must not depend on the launching account or cwd."""
 
+import os
 from pathlib import Path
 
 import pytest
@@ -90,3 +91,36 @@ def test_incomplete_setup_cannot_activate_radio_or_lan(tmp_path):
     assert not loaded.get("radio_type") and not loaded.get("radios")
     assert loaded["http"]["host"] == "127.0.0.1"
     assert yaml.safe_load(path.read_text(encoding="utf-8"))["radios"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows DACLs")
+def test_shared_directory_cannot_hold_new_identity(tmp_path):
+    import win32security as security
+
+    from repeater.windows_host.paths import load_host_config
+
+    shared = tmp_path / "Unsafe directory"
+    shared.mkdir(mode=0o700)
+    info = security.DACL_SECURITY_INFORMATION
+    descriptor = security.GetFileSecurity(str(shared), info)
+    acl = descriptor.GetSecurityDescriptorDacl()
+    acl.AddAccessAllowedAce(
+        security.ACL_REVISION, 1, security.CreateWellKnownSid(security.WinWorldSid)
+    )
+    descriptor.SetSecurityDescriptorDacl(True, acl, False)
+    security.SetFileSecurity(str(shared), info, descriptor)
+    with pytest.raises(ConfigurationError, match="permissions"):
+        load_host_config(shared)
+    assert not list(shared.iterdir())
+
+
+def test_provisioned_host_rejects_unsupported_driver_before_start(tmp_path):
+    from repeater.windows_host.paths import load_host_config
+
+    path, config = load_host_config(tmp_path)
+    config.update(setup_completed=True, radio_type="sx1262_ch341")
+    assert ConfigManager(str(path), config).save_to_file()
+    saved = path.read_bytes()
+    with pytest.raises(ConfigurationError, match="Windows"):
+        load_host_config(tmp_path)
+    assert path.read_bytes() == saved

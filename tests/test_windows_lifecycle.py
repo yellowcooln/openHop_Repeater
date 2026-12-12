@@ -24,7 +24,7 @@ from repeater.config_manager import ConfigManager
 # Simulate loss of Internet for the child only, without changing guest routes
 # or the machine firewall. Exercise the actual entry point and loopback TCP.
 _OFFLINE = """
-import runpy, sys
+import sys
 
 def local_only(event, args):
     if event in {"socket.connect", "socket.bind", "socket.sendto"}:
@@ -36,7 +36,7 @@ def local_only(event, args):
             raise OSError("offline")
 
 sys.addaudithook(local_only)
-runpy.run_module("repeater.main", run_name="__main__")
+print("offline guard installed", flush=True)
 """
 
 
@@ -47,11 +47,15 @@ def running_host(root, cwd):
             if root.exists():
                 pytest.fail("listener did not close on shutdown")
             pytest.skip("host smoke requires unused loopback port 8000")
-    env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1]))
+    # Apply the same offline boundary to every supervised generation.
+    (cwd / "sitecustomize.py").write_text(_OFFLINE, encoding="utf-8")
+    env = dict(
+        os.environ, PYTHONPATH=os.pathsep.join((str(cwd), str(Path(__file__).resolve().parents[1])))
+    )
     log = cwd / "daemon.log"
     with log.open("w", encoding="utf-8") as output:
         child = subprocess.Popen(
-            [sys.executable, "-c", _OFFLINE, "--data-dir", str(root)],
+            [sys.executable, "-m", "repeater.main", "--data-dir", str(root)],
             stdout=output,
             stderr=subprocess.STDOUT,
             cwd=cwd,
@@ -85,6 +89,7 @@ def running_host(root, cwd):
         child.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGTERM)
         assert child.wait(timeout=20) == 0
         messages = log.read_text(encoding="utf-8", errors="replace")
+        assert messages.count("offline guard installed") >= 2
         assert "Shutdown: services stopped" in messages
         assert "Shutdown did not complete" not in messages
     finally:
@@ -99,6 +104,9 @@ def test_offline_host_restart(tmp_path):
     with running_host(root, tmp_path) as (get, status):
         assert status["needs_setup"] is True
         assert b"/assets/" in get("/")
+        options = json.loads(get("/api/hardware_options"))["hardware"]
+        assert [item["key"] for item in options] == ["modem_tcp", "modem_usb"]
+        assert json.loads(get("/api/radio_presets"))["presets"]
         data = yaml.safe_load(path.read_text(encoding="utf-8"))
         fingerprint = data["windows_host"]["public_key"]
     db = root / "storage" / "repeater.db"
@@ -159,3 +167,76 @@ def test_provisioned_without_radio(tmp_path):
             assert received.wait(5)
         finally:
             client.close()
+
+
+def test_wizard_restarts_into_disconnected_tcp(tmp_path):
+    root = tmp_path / "Windows offline TCP"
+    path = root / "config.yaml"
+    password = secrets.token_urlsafe(24)
+    with socket.socket() as unused, running_host(root, tmp_path) as (get, status):
+        unused.bind(("127.0.0.1", 0))  # reserved, intentionally not listening
+        assert status["needs_setup"]
+        public_key = yaml.safe_load(path.read_text(encoding="utf-8"))["windows_host"]["public_key"]
+        preset = json.loads(get("/api/radio_presets"))["presets"][0]
+        result = json.loads(
+            get(
+                "/api/setup_wizard",
+                {
+                    "node_name": "Offline TCP",
+                    "admin_password": password,
+                    "hardware_key": "modem_tcp",
+                    "modem_tcp_host": "127.0.0.1",
+                    "modem_tcp_port": unused.getsockname()[1],
+                    "radio_preset": preset,
+                },
+            )
+        )
+        assert result["success"] and result.get("restart_scheduled")
+        credentials = {"username": "admin", "password": password, "client_id": "smoke"}
+        deadline = time.monotonic() + 55
+        log = tmp_path / "daemon.log"
+        while time.monotonic() < deadline:
+            if "Shutdown: services stopped" in log.read_text(encoding="utf-8", errors="replace"):
+                try:
+                    token = json.loads(get("/auth/login", credentials))["token"]
+                    stats = json.loads(get("/api/stats", token=token))
+                    break
+                except (URLError, ConnectionError):
+                    pass
+            time.sleep(0.25)
+        else:
+            pytest.fail("No authenticated readiness after setup restart")
+        assert stats["public_key"] == public_key
+        assert stats["radio_type"] == "modem_tcp"
+        saved = yaml.safe_load(path.read_text(encoding="utf-8"))
+        assert saved["repeater"]["node_name"] == "Offline TCP"
+        assert saved["modem_tcp"]["port"] == unused.getsockname()[1]
+        assert not json.loads(get("/api/needs_setup"))["needs_setup"]
+    assert (
+        log.read_text(encoding="utf-8", errors="replace").count("Shutdown: services stopped") == 2
+    )
+
+
+def test_second_launch_does_not_start_another_engine(tmp_path):
+    root = tmp_path / "Single owner"
+    with running_host(root, tmp_path) as (get, status):
+        env = dict(
+            os.environ,
+            PYTHONPATH=os.pathsep.join((str(tmp_path), str(Path(__file__).resolve().parents[1]))),
+        )
+        with subprocess.Popen(
+            [sys.executable, "-m", "repeater.main", "--data-dir", str(root)],
+            cwd=tmp_path,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        ) as second:
+            try:
+                output, _ = second.communicate(timeout=15)
+            finally:
+                if second.poll() is None:
+                    second.kill()
+            assert second.returncode == 0
+            assert b"already running" in output
+            assert b"Repeater daemon started" not in output
+        assert json.loads(get("/api/needs_setup")) == status

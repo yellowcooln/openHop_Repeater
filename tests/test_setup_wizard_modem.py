@@ -277,3 +277,150 @@ def test_wizard_rejects_short_admin_password(wizard_env):
 
     assert result["success"] is False
     assert "at least 8 characters" in result["error"]
+
+
+def test_native_host_offers_only_supported_modems(wizard_env):
+    _, path, api, set_request = wizard_env
+    api.config["windows_host"] = {"public_key": "test"}
+    options = api.hardware_options()["hardware"]
+    assert [item["key"] for item in options] == ["modem_tcp", "modem_usb"]
+    assert "/dev/" not in json.dumps(options)
+    assert options[1]["config"]["serial_port_format"] == "COM"
+    original = path.read_bytes()
+    for unsupported in ("kiss", "waveshare", "sx1262_ch341"):
+        set_request(dict(_BASE_REQUEST, hardware_key=unsupported))
+        assert not api.setup_wizard()["success"]
+        assert path.read_bytes() == original
+
+
+def test_wizard_atomic_failure_keeps_setup_open(wizard_env, monkeypatch):
+    _, path, api, set_request = wizard_env
+    set_request(dict(_BASE_REQUEST, hardware_key="modem_tcp", modem_tcp_host="127.0.0.1"))
+    original = path.read_bytes()
+
+    def deny(*args):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr("os.replace", deny)
+    assert not api.setup_wizard()["success"]
+    assert path.read_bytes() == original
+    assert not api.config.get("setup_completed")
+
+
+@pytest.mark.parametrize("port", ["", "/dev/ttyACM0", "COM0", "COM-1", "USB1"])
+def test_native_rejects_invalid_usb_port(wizard_env, port):
+    _, path, api, set_request = wizard_env
+    api.config["windows_host"] = {}
+    original = path.read_bytes()
+    set_request(dict(_BASE_REQUEST, hardware_key="modem_usb", modem_usb_port=port))
+    result = api.setup_wizard()
+    assert not result["success"] and "COM" in result["error"]
+    assert path.read_bytes() == original
+
+
+def test_native_high_com_port(wizard_env):
+    _, path, api, set_request = wizard_env
+    api.config["windows_host"] = {}
+    set_request(dict(_BASE_REQUEST, hardware_key="modem_usb", modem_usb_port="COM128"))
+    assert api.setup_wizard()["success"]
+    assert _read_yaml(path)["modem_usb"]["port"] == "COM128"
+
+
+@pytest.mark.parametrize("host,port", [("", 5055), ("localhost", 0), ("localhost", 65536)])
+def test_native_tcp_needs_destination(wizard_env, host, port):
+    _, path, api, set_request = wizard_env
+    api.config["windows_host"] = {}
+    original = path.read_bytes()
+    set_request(
+        dict(_BASE_REQUEST, hardware_key="modem_tcp", modem_tcp_host=host, modem_tcp_port=port)
+    )
+    result = api.setup_wizard()
+    assert not result["success"] and "TCP" in result["error"]
+    assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"radio_type": "sx1262_ch341"},
+        {"radio_type": "modem_usb", "modem_usb": {"port": "/dev/ttyACM0"}},
+        {"radios": [{"id": "a", "radio_type": "kiss"}]},
+    ],
+)
+def test_native_restore_rejects_incompatible_modem_without_mutation(wizard_env, change):
+    _, path, api, set_request = wizard_env
+    api.config["windows_host"] = {}
+    original = path.read_bytes()
+    set_request({"config": change})
+    result = api.config_import()
+    assert not result["success"] and "Windows" in result["error"]
+    assert path.read_bytes() == original
+    assert "radio_type" not in api.config and "radios" not in api.config
+
+
+def test_windows_restart_not_systemd(wizard_env, monkeypatch):
+    from types import SimpleNamespace
+
+    _, _, api, set_request = wizard_env
+    api.config["windows_host"] = {}
+    requests = []
+    api.daemon_instance = SimpleNamespace(request_restart=lambda: requests.append(True) or True)
+    monkeypatch.setattr(
+        "repeater.service_utils.restart_service", lambda: pytest.fail("not systemd")
+    )
+    set_request(dict(_BASE_REQUEST, hardware_key="modem_tcp", modem_tcp_host="127.0.0.1"))
+    assert api.setup_wizard()["success"]
+    assert requests == [True]
+    assert api.restart_service()["success"]
+    assert requests == [True, True]
+
+
+def test_windows_restore_save_failure_is_not_live(wizard_env, monkeypatch):
+    _, path, api, set_request = wizard_env
+    api.config["windows_host"] = {}
+    original = path.read_bytes()
+    set_request({"config": {"radio_type": "modem_usb", "modem_usb": {"port": "COM129"}}})
+
+    def deny(*_):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr("os.replace", deny)
+    assert not api.config_import()["success"]
+    assert path.read_bytes() == original
+    assert "radio_type" not in api.config
+
+
+def test_windows_full_backup_restores_expanded_identity(wizard_env):
+    from repeater.keygen import generate_meshcore_keypair
+    from repeater.windows_host.paths import load_host_config
+
+    root, _, _, set_request = wizard_env
+    path, config = load_host_config(root / "imported")
+    api = APIEndpoints(config=config, config_path=str(path))
+    public, private = generate_meshcore_keypair()
+    set_request({"config": {"repeater": {"identity_key": private.hex()}}})
+    assert api.config_import()["success"]
+    _, after = load_host_config(path.parent)
+    assert after["windows_host"]["public_key"] == public.hex()
+
+
+def test_windows_restore_rejects_malformed_identity(wizard_env):
+    _, path, api, set_request = wizard_env
+    api.config["windows_host"] = {}
+    original = path.read_bytes()
+    set_request({"config": {"repeater": {"identity_key": "aa"}}})
+    assert not api.config_import()["success"]
+    assert original == path.read_bytes()
+
+
+def test_windows_explicit_vanity_change_preserves_new_identity(wizard_env):
+    from repeater.windows_host.paths import load_host_config
+
+    root, _, _, set_request = wizard_env
+    path, config = load_host_config(root / "vanity")
+    api = APIEndpoints(config=config, config_path=str(path))
+    set_request({"prefix": "A", "apply": True})
+    result = api.generate_vanity_key()
+    assert result["success"]
+    _, after = load_host_config(path.parent)
+    assert after["windows_host"]["public_key"] == result["data"]["public_hex"].lower()

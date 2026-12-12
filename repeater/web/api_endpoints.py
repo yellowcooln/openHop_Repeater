@@ -1356,7 +1356,7 @@ class APIEndpoints:
             config_path = getattr(self, "_config_path", None)
             try:
                 if config_path:
-                    with open(config_path, "r") as f:
+                    with open(config_path, "r", encoding="utf-8") as f:
                         config = yaml.safe_load(f) or {}
             except Exception as exc:
                 # Fall back to in-memory config if file cannot be read.
@@ -1383,25 +1383,32 @@ class APIEndpoints:
             logger.error(f"Error serving site_info: {e}")
             return {"success": True, "site_name": ""}
 
+    def _radio_asset(self, name: str) -> Path:
+        # Managed installations always use the matching release assets, not
+        # stale copies in writable storage. Retain Linux/Buildroot overrides.
+        if "windows_host" not in self.config:
+            installed = resolve_storage_dir(self.config, config_path=self._config_path) / name
+            if installed.exists():
+                return installed
+        packaged = Path(__file__).resolve().parents[1] / "presets" / name
+        return packaged if packaged.is_file() else Path(__file__).resolve().parents[2] / name
+
     @cherrypy.expose
     @cherrypy.tools.json_out()
     def hardware_options(self):
         """Get available hardware configurations from radio-settings.json"""
         try:
-            import json
-
-            # Check config-based location first, then development location
-            config_dir = resolve_storage_dir(self.config, config_path=self._config_path)
-            installed_path = config_dir / "radio-settings.json"
-            dev_path = os.path.join(os.path.dirname(__file__), "..", "..", "radio-settings.json")
-
-            hardware_file = str(installed_path) if installed_path.exists() else dev_path
+            hardware_file = self._radio_asset("radio-settings.json")
             hardware_list = []
 
             if os.path.exists(hardware_file):
-                with open(hardware_file, "r") as f:
+                with open(hardware_file, encoding="utf-8") as f:
                     hardware_data = json.load(f)
                 hardware_configs = hardware_data.get("hardware", {})
+                if "windows_host" in self.config:
+                    from repeater.windows_host.modems import hardware_options
+
+                    hardware_configs = hardware_options(hardware_configs)
                 for hw_key, hw_config in hardware_configs.items():
                     if isinstance(hw_config, dict):
                         hardware_list.append(
@@ -1423,20 +1430,12 @@ class APIEndpoints:
     def radio_presets(self):
         """Get radio preset configurations from local file"""
         try:
-            import json
-
-            # Check config-based location first, then development location
-            config_dir = resolve_storage_dir(self.config, config_path=self._config_path)
-            installed_path = config_dir / "radio-presets.json"
-            dev_path = os.path.join(os.path.dirname(__file__), "..", "..", "radio-presets.json")
-
-            presets_file = str(installed_path) if installed_path.exists() else dev_path
-
+            presets_file = self._radio_asset("radio-presets.json")
             if not os.path.exists(presets_file):
-                logger.error(f"Presets file not found. Tried: {installed_path}, {dev_path}")
+                logger.error("Presets file not found: %s", presets_file)
                 return {"error": "Radio presets file not found"}
 
-            with open(presets_file, "r") as f:
+            with open(presets_file, encoding="utf-8") as f:
                 presets_data = json.load(f)
 
             # Extract entries from local file
@@ -1544,7 +1543,7 @@ class APIEndpoints:
             # Setup wizard is first-run only. After setup, use /auth/change_password
             # and /api/update_radio_config for subsequent changes.
             try:
-                with open(self._config_path, "r") as f:
+                with open(self._config_path, "r", encoding="utf-8") as f:
                     current_config = yaml.safe_load(f) or {}
             except Exception:
                 current_config = self.config or {}
@@ -1578,18 +1577,19 @@ class APIEndpoints:
             if not admin_password or len(admin_password) < 8:
                 return {"success": False, "error": "Admin password must be at least 8 characters"}
 
-            import json
+            if "windows_host" in self.config:
+                from repeater.windows_host.modems import validate_setup
 
-            config_dir = resolve_storage_dir(self.config, config_path=self._config_path)
-            installed_path = config_dir / "radio-settings.json"
-            dev_path = os.path.join(os.path.dirname(__file__), "..", "..", "radio-settings.json")
-            hardware_file = str(installed_path) if installed_path.exists() else dev_path
+                error = validate_setup(hardware_key, data)
+                if error:
+                    return {"success": False, "error": error}
 
+            hardware_file = self._radio_asset("radio-settings.json")
             if hardware_key != "kiss":
                 if not os.path.exists(hardware_file):
-                    logger.error(f"Hardware file not found. Tried: {installed_path}, {dev_path}")
+                    logger.error("Hardware file not found: %s", hardware_file)
                     return {"success": False, "error": "Hardware configuration file not found"}
-                with open(hardware_file, "r") as f:
+                with open(hardware_file, encoding="utf-8") as f:
                     hardware_data = json.load(f)
                 hardware_configs = hardware_data.get("hardware", {})
                 hw_config = hardware_configs.get(hardware_key, {})
@@ -1602,7 +1602,7 @@ class APIEndpoints:
                 hw_config = {}
 
             # Read current config first so we can update it
-            with open(self._config_path, "r") as f:
+            with open(self._config_path, "r", encoding="utf-8") as f:
                 config_yaml = yaml.safe_load(f)
 
             # Update repeater settings
@@ -1778,15 +1778,10 @@ class APIEndpoints:
             # Explicit setup writes canonical names only.
             config_yaml = normalize_modem_config(config_yaml)
             config_yaml["setup_completed"] = True
-            with open(self._config_path, "w", encoding="utf-8") as f:
-                yaml.safe_dump(
-                    config_yaml,
-                    f,
-                    default_flow_style=False,
-                    sort_keys=False,
-                    allow_unicode=True,
-                    width=1000000,
-                )
+            from repeater.config_manager import ConfigManager
+
+            if not ConfigManager(self._config_path, config_yaml).save_to_file():
+                return {"success": False, "error": "Failed to save setup configuration"}
             self.config["setup_completed"] = True
 
             logger.info(
@@ -1807,9 +1802,12 @@ class APIEndpoints:
                 except Exception as e:
                     logger.error(f"Failed to restart service: {e}")
 
-            # Start restart in background thread
-            restart_thread = threading.Thread(target=delayed_restart, daemon=True)
-            restart_thread.start()
+            if "windows_host" in self.config:
+                request_restart = getattr(self.daemon_instance, "request_restart", None)
+                scheduled = bool(request_restart and request_restart())
+            else:
+                threading.Thread(target=delayed_restart, daemon=True).start()
+                scheduled = True
 
             result_config = {
                 "node_name": node_name,
@@ -1834,7 +1832,12 @@ class APIEndpoints:
                 # token deliberately omitted from response (sensitive)
             return {
                 "success": True,
-                "message": "Setup completed successfully. Service is restarting...",
+                "restart_scheduled": scheduled,
+                "message": (
+                    "Setup completed successfully. Service is restarting..."
+                    if scheduled
+                    else "Setup saved. Restart openHop Repeater to apply."
+                ),
                 "config": result_config,
             }
 
@@ -3381,6 +3384,11 @@ class APIEndpoints:
 
         try:
             self._require_post()
+            if "windows_host" in self.config:
+                request_restart = getattr(self.daemon_instance, "request_restart", None)
+                if request_restart and request_restart():
+                    return {"success": True, "message": "Restart scheduled"}
+                return self._error("Cannot schedule a restart on this host")
             from repeater.service_utils import restart_service as do_restart
 
             logger.warning("Service restart requested via API")
@@ -9157,6 +9165,26 @@ class APIEndpoints:
                 if incoming_radios is not None and not isinstance(incoming_radios, list):
                     return self._error("radios must be a list or null")
 
+            if "windows_host" in self.config and {
+                "radio_type",
+                "modem_tcp",
+                "modem_usb",
+                "radios",
+            }.intersection(imported_config):
+                from repeater.windows_host.modems import validate_radios
+
+                candidate = {**current_config, **imported_config}
+                for kind in ("modem_tcp", "modem_usb"):
+                    if isinstance(imported_config.get(kind), dict):
+                        candidate[kind] = {
+                            **(current_config.get(kind) or {}),
+                            **imported_config[kind],
+                        }
+                try:
+                    validate_radios(candidate)
+                except ValueError as exc:
+                    return self._error(str(exc))
+
             # Fabric fan-out is only checked when the radio stack is built, so
             # an impossible combination would persist here and then refuse to
             # start at the next restart. Check the merged result before touching
@@ -9193,12 +9221,16 @@ class APIEndpoints:
 
             updated_sections = []
             restart_required = False
+            managed = "windows_host" in self.config
+            staged = {}
 
             for section, value in imported_config.items():
                 if section not in ALLOWED_SECTIONS:
                     logger.info(f"Config import: skipping unknown section '{section}'")
                     continue
 
+                if managed and section == "repeater" and not isinstance(value, dict):
+                    return self._error("Invalid repeater section")
                 if section == "repeater" and isinstance(value, dict):
                     # Preserve security secrets that are redacted
                     sec = value.get("security", {})
@@ -9212,11 +9244,19 @@ class APIEndpoints:
                     if ik and isinstance(ik, str) and ik != "*** REDACTED ***":
                         try:
                             value["identity_key"] = bytes.fromhex(ik)
+                            if managed:
+                                from repeater.windows_host.paths import public_fingerprint
+
+                                staged["windows_host"] = {
+                                    "public_key": public_fingerprint(value["identity_key"])
+                                }
                             if value["identity_key"] != self.config.get("repeater", {}).get(
                                 "identity_key"
                             ):
                                 restart_required = True
                         except ValueError:
+                            if managed:
+                                return self._error("Invalid backup identity; nothing was imported")
                             logger.warning("Config import: invalid identity_key hex, skipping")
                             value.pop("identity_key", None)
                     else:
@@ -9273,7 +9313,10 @@ class APIEndpoints:
                 }:
                     restart_required = True
 
-                if section == "radio_type":
+                if managed:
+                    # ConfigManager must publish only after a successful replacement.
+                    staged[section] = value
+                elif section == "radio_type":
                     # radio_type is a top-level scalar, not a dict
                     self.config[section] = value
                 elif section == "radios":
@@ -9303,6 +9346,25 @@ class APIEndpoints:
             # Partial first-run restores must still allow the existing wizard;
             # finish provisioning once credentials have actually been supplied.
             # setup_completed is deliberately not an importable section.
+            if managed:
+                candidate = {
+                    **self.config,
+                    "repeater": {**self.config.get("repeater", {}), **staged.get("repeater", {})},
+                }
+                if request_user or not self._setup_status_from_config(candidate)[0]:
+                    staged["setup_completed"] = True
+                persisted = self.config_manager.update_and_save(
+                    staged, live_update=True, live_update_sections=updated_sections
+                )
+                if not persisted["saved"]:
+                    return self._error("Failed to save imported settings")
+                return {
+                    "success": True,
+                    "message": f"Imported {len(updated_sections)} config section(s)",
+                    "sections_updated": updated_sections,
+                    "saved": True,
+                    "restart_required": restart_required,
+                }
             if request_user or not self._setup_status_from_config(self.config)[0]:
                 self.config["setup_completed"] = True
 
@@ -9433,10 +9495,20 @@ class APIEndpoints:
 
             if apply_key:
                 # Save as the repeater identity key
-                self.config.setdefault("repeater", {})["identity_key"] = bytes.fromhex(
-                    result["private_hex"]
-                )
-                self.config_manager.save_to_file()
+                key = bytes.fromhex(result["private_hex"])
+                if "windows_host" in self.config:
+                    persisted = self.config_manager.update_and_save(
+                        {
+                            "repeater": {"identity_key": key},
+                            "windows_host": {"public_key": result["public_hex"]},
+                        },
+                        live_update=False,
+                    )
+                    if not persisted["saved"]:
+                        return self._error("Could not save the new identity")
+                else:
+                    self.config.setdefault("repeater", {})["identity_key"] = key
+                    self.config_manager.save_to_file()
                 result["applied"] = True
                 logger.info(
                     f"Applied new vanity identity key (prefix={prefix}, "

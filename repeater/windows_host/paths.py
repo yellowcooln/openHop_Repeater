@@ -13,6 +13,63 @@ from repeater.exceptions import ConfigurationError
 from repeater.modem_config import normalize_modem_config
 
 
+def _check_access(path: Path) -> None:
+    """Reject shared Windows data rather than changing an existing directory's ACL."""
+    if os.name != "nt":
+        return
+    import stat
+
+    import pywintypes
+    import win32api
+    import win32con
+    import win32security as security
+
+    try:
+        if path.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ConfigurationError(f"Unexpected data link at {path}")
+        token = security.OpenProcessToken(win32api.GetCurrentProcess(), win32con.TOKEN_QUERY)
+        try:
+            user, _ = security.GetTokenInformation(token, security.TokenUser)
+        finally:
+            token.Close()
+        allowed = (
+            user,
+            security.CreateWellKnownSid(security.WinBuiltinAdministratorsSid),
+            security.CreateWellKnownSid(security.WinLocalSystemSid),
+        )
+        # CPython's Windows mkdir(0o700) grants OWNER RIGHTS, which follows
+        # the file owner. Validate ownership independently of inherited ACEs.
+        principals = (
+            *allowed,
+            security.ConvertStringSidToSid("S-1-3-4"),
+            security.CreateWellKnownSid(security.WinCreatorOwnerSid),
+        )
+        descriptor = security.GetFileSecurity(
+            str(path), security.OWNER_SECURITY_INFORMATION | security.DACL_SECURITY_INFORMATION
+        )
+        acl = descriptor.GetSecurityDescriptorDacl()
+        if descriptor.GetSecurityDescriptorOwner() in allowed and acl is not None:
+            for index in range(acl.GetAceCount()):
+                ace = acl.GetAce(index)
+                kind = ace[0][0]
+                if kind == security.ACCESS_DENIED_ACE_TYPE:
+                    continue
+                if kind != security.ACCESS_ALLOWED_ACE_TYPE or ace[-1] not in principals:
+                    break
+            else:
+                return
+    except (OSError, pywintypes.error):
+        raise ConfigurationError(f"Cannot verify Windows permissions on {path}") from None
+    raise ConfigurationError(f"Unsafe Windows permissions on {path}; use a private data directory")
+
+
+def public_fingerprint(key: bytes) -> str:
+    """Accept standard signing seeds and intact MeshCore expanded identities."""
+    if not isinstance(key, bytes) or len(key) not in (32, 64):
+        raise ValueError("Invalid node identity")
+    return LocalIdentity(seed=key).get_public_key().hex()
+
+
 def _initialize(path: Path) -> None:
     identity = LocalIdentity()
     # Store the supported binary identity in the same atomic document as setup,
@@ -53,10 +110,15 @@ def load_host_config(data_dir: Path | None = None) -> tuple[Path, dict]:
     path = data_dir / "config.yaml"
     try:
         data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _check_access(data_dir)
         if not any(data_dir.iterdir()):
             # An exclusive create also prevents two first launches issuing two keys.
             (data_dir / "storage").mkdir(mode=0o700)
             _initialize(path)
+        if path.exists():
+            _check_access(path)
+        if (data_dir / "storage").exists():
+            _check_access(data_dir / "storage")
         raw = yaml.safe_load(path.read_text(encoding="utf-8"))
     except (OSError, yaml.YAMLError):
         # YAML errors can contain the offending line, including private data.
@@ -66,9 +128,7 @@ def load_host_config(data_dir: Path | None = None) -> tuple[Path, dict]:
 
     try:
         key = raw["repeater"]["identity_key"]
-        if not isinstance(key, bytes) or len(key) != 32:
-            raise ValueError
-        if LocalIdentity(seed=key).get_public_key().hex() != raw["windows_host"]["public_key"]:
+        if public_fingerprint(key) != raw["windows_host"]["public_key"]:
             raise ValueError
     except (KeyError, TypeError, ValueError, RuntimeError):
         raise ConfigurationError(
@@ -85,4 +145,11 @@ def load_host_config(data_dir: Path | None = None) -> tuple[Path, dict]:
     # LAN access requires separate installer consent, not just a restored host value.
     raw["http"] = {"enabled": True, "host": "127.0.0.1", "port": 8000}
     raw["storage"] = {**raw.get("storage", {}), "storage_dir": str(data_dir / "storage")}
-    return path, resolve_config(normalize_modem_config(raw), str(path))
+    from repeater.windows_host.modems import validate_radios
+
+    config = normalize_modem_config(raw)
+    try:
+        validate_radios(config)
+    except ValueError as exc:
+        raise ConfigurationError(str(exc)) from exc
+    return path, resolve_config(config, str(path))

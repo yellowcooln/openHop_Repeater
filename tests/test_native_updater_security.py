@@ -81,7 +81,8 @@ def test_built_wheel_contains_service_without_checkout(tmp_path):
     # Build locally with installed build tools only: no pip, network or install.
     project = tmp_path / "project"
     project.mkdir()
-    for name in ("pyproject.toml", "setup.py", "README.md", "LICENSE"):
+    assets = ("radio-settings.json", "radio-presets.json")
+    for name in ("pyproject.toml", "setup.py", "README.md", "LICENSE", *assets):
         shutil.copy2(ROOT / name, project / name)
     shutil.copytree(
         ROOT / "repeater", project / "repeater", ignore=shutil.ignore_patterns("__pycache__")
@@ -101,6 +102,8 @@ def test_built_wheel_contains_service_without_checkout(tmp_path):
     assert result.returncode == 0, result.stderr
     wheel = next((project / "dist").glob("*.whl"))
     with ZipFile(wheel) as archive:
+        for name in assets:
+            assert archive.read(f"repeater/presets/{name}") == (ROOT / name).read_bytes()
         notes = archive.read("repeater/release_notes.json")
         assert notes == (ROOT / "repeater/release_notes.json").read_bytes()
         assert json.loads(notes)["schema_version"] == 1

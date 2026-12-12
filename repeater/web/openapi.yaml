@@ -4135,6 +4135,10 @@ paths:
     get:
       tags: [System]
       summary: Get supported hardware options
+      description: >-
+        Use the host's hardware list, not the browser OS. A managed Windows host
+        returns modem_tcp then modem_usb. Its USB option includes
+        config.serial_port_format = COM and requires an explicit COM port.
       responses:
         '200':
           description: Hardware options
@@ -4179,7 +4183,9 @@ paths:
               type: object
       responses:
         '200':
-          description: Setup applied
+          description: >-
+            Setup applied. restart_scheduled indicates a requested restart,
+            not readiness. Wait for the host to become available again.
           content:
             application/json:
               schema:

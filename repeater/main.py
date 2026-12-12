@@ -2305,7 +2305,7 @@ class RepeaterDaemon:
                     signal.signal(sig, previous)
 
 
-def main():
+def main(*, managed_worker=False):
 
     import argparse
 
@@ -2333,6 +2333,11 @@ def main():
 
             from repeater.windows_host.paths import load_host_config
 
+            if not managed_worker:
+                from repeater.windows_host.launcher import supervise
+
+                sys.exit(supervise(args))
+
             path, config = load_host_config(
                 Path(args.data_dir) if args.data_dir is not None else None
             )
@@ -2350,6 +2355,10 @@ def main():
         daemon = RepeaterDaemon(config, radio=None)
         daemon.config_path = config_path
 
+        if managed_worker:
+            from repeater.windows_host.worker import run_worker
+
+            sys.exit(asyncio.run(run_worker(daemon)))
         asyncio.run(daemon.run())
     except KeyboardInterrupt:
         logger.info("Repeater stopped")
