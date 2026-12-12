@@ -4,6 +4,8 @@ import asyncio
 import os
 import signal
 import threading
+from contextlib import ExitStack
+from pathlib import Path
 
 from repeater.windows_host.launcher import RESTART
 
@@ -49,7 +51,26 @@ async def run_worker(daemon) -> int:
 
     daemon.request_restart = request_restart
     threading.Thread(target=watch_owner, daemon=True, name="host-owner").start()
-    await daemon.run(on_ready=_notify_owner)
+    service = "OPENHOP_WORKER_READY" in os.environ
+    with ExitStack() as resources:
+
+        def ready():
+            if os.name == "nt":
+                from repeater.windows_host.control import EngineControl
+                from repeater.windows_host.pipe import serve
+
+                def stop():
+                    restarting.clear()
+                    loop.call_soon_threadsafe(loop.call_later, 0.25, shutdown)
+
+                operator = os.environ.pop("OPENHOP_OPERATOR_SID", None) if service else None
+                dispatch = EngineControl(daemon, service=service, stop=stop)
+                resources.enter_context(
+                    serve(Path(daemon.config_path).parent, dispatch, operator=operator)
+                )
+            _notify_owner()
+
+        await daemon.run(on_ready=ready)
     return RESTART if restarting.is_set() else 0
 
 

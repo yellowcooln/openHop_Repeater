@@ -21,6 +21,8 @@ import psutil
 import win32service as scm
 import yaml
 
+from repeater.windows_host.pipe import Client, current_sid
+
 NAME = "OpenHopDevHost"
 ACCOUNT = "NT SERVICE\\" + NAME
 DATA = Path(os.environ["ProgramData"]) / "openHop-Dev-Host"
@@ -91,6 +93,11 @@ def exercise(service):
     worker = listener()
     assert_owner(service, worker)
     assert get("/api/needs_setup")["needs_setup"]
+    client = Client(DATA, NAME)
+    assert client.ask()["snapshot"]["setup"] and client.pid == worker.pid
+    assert client.ask("stop")["result"] == "denied"
+    assert client.ask("restart")["result"] == "denied"
+    assert client.ask("mode:forward:monitor")["result"] == "denied"
     path = DATA / "config.yaml"
     public = yaml.safe_load(path.read_text(encoding="utf-8"))["windows_host"]["public_key"]
     print("Fresh setup ready under dedicated service account on loopback", flush=True)
@@ -130,7 +137,29 @@ def exercise(service):
                 wait(service, scm.SERVICE_RUNNING)
             assert_owner(service, listener())
             assert not get("/api/needs_setup")["needs_setup"]
-            stats = get("/api/stats", token=get("/auth/login", credentials)["token"])
+            token = get("/auth/login", credentials)["token"]
+            stats = get("/api/stats", token=token)
+            snapshot = client.ask()["snapshot"]
+            assert client.pid == listener().pid and snapshot["link"] == "TCP disconnected"
+            assert snapshot["name"] == "Windows Service Lab"
+            if not cycle:
+                generation = client.pid
+                assert get("/api/set_mode", {"mode": "no_tx"}, token=token)["persisted"]
+                assert client.ask()["snapshot"]["mode"] == "no_tx"
+                assert client.ask("mode:forward:monitor")["result"] == "stale"
+                assert client.ask("mode:no_tx:monitor")["result"] == "applied"
+                assert generation == client.pid == listener().pid
+                assert (
+                    yaml.safe_load(path.read_text(encoding="utf-8"))["repeater"]["mode"]
+                    == "monitor"
+                )
+                print(
+                    "Live WebUI to pipe readback, stale request denied, Monitor saved without restart",
+                    flush=True,
+                )
+            else:
+                assert snapshot["mode"] == "monitor"
+                print("Monitor retained after SCM stop/start", flush=True)
             assert stats["public_key"] == public
             assert stats["modem_disconnected"] == ["modem_tcp"]
             assert (
@@ -159,6 +188,8 @@ def main():
             str(DATA),
             "--service-name",
             NAME,
+            "--operator-sid",
+            current_sid(),
         ]
     )
     manager = scm.OpenSCManager(None, None, scm.SC_MANAGER_CREATE_SERVICE)

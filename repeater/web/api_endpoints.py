@@ -2096,19 +2096,12 @@ class APIEndpoints:
         try:
             self._require_post()
             data = cherrypy.request.json
-            new_mode = data.get("mode", "forward")
-            if new_mode not in ["forward", "monitor", "no_tx"]:
-                return self._error("Invalid mode. Must be 'forward', 'monitor', or 'no_tx'")
-            if "repeater" not in self.config:
-                self.config["repeater"] = {}
-            self.config["repeater"]["mode"] = new_mode
+            from repeater.config_manager import OPERATING_MODES, change_operating_mode
 
-            # The engine reads the mode live from the shared config dict;
-            # update_and_save writes it to disk so the choice survives a
-            # restart.
-            result = self.config_manager.update_and_save(
-                updates={}, live_update=True, live_update_sections=["repeater"]
-            )
+            new_mode = data.get("mode", "forward")
+            if new_mode not in OPERATING_MODES:
+                return self._error("Invalid mode. Must be 'forward', 'monitor', or 'no_tx'")
+            result = change_operating_mode(self.config, self.config_manager, new_mode)
             if not result.get("saved", False):
                 return self._error(result.get("error", "Failed to save configuration to file"))
 

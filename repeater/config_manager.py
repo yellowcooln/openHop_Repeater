@@ -18,6 +18,54 @@ logger = logging.getLogger("ConfigManager")
 _CONFIG_WRITE_LOCK = threading.RLock()
 
 
+OPERATING_MODES = ("forward", "monitor", "no_tx")
+
+
+def effective_mode(daemon) -> str:
+    """Local sends and forwarding must agree before we display a mode."""
+    with _CONFIG_WRITE_LOCK:
+        mode = daemon.config.get("repeater", {}).get("mode", "forward")
+        engine = getattr(daemon.repeater_handler, "config", None)
+        if (
+            mode in OPERATING_MODES
+            and engine is not None
+            and engine.get("repeater", {}).get("mode", "forward") == mode
+        ):
+            return mode
+        return ""
+
+
+def change_operating_mode(config, manager, mode, *, expected=None) -> dict:
+    """Serialize WebUI and local controls. As before, a save failure does not undo No TX."""
+    if mode not in OPERATING_MODES:
+        raise ValueError("Invalid operating mode")
+    with _CONFIG_WRITE_LOCK:
+        if expected is not None and (
+            expected not in OPERATING_MODES or effective_mode(manager.daemon) != expected
+        ):
+            return {"result": "stale"}
+        config.setdefault("repeater", {})["mode"] = mode
+        report = manager.update_and_save(
+            updates={}, live_update=True, live_update_sections=["repeater"]
+        )
+        if expected is None:
+            return report
+        effective = effective_mode(manager.daemon)
+        persisted = False
+        if report.get("saved"):
+            try:
+                with open(manager.config_path, encoding="utf-8") as stream:
+                    saved = yaml.safe_load(stream)
+                persisted = saved["repeater"].get("mode") == mode
+            except (OSError, ValueError, yaml.YAMLError, KeyError, TypeError, AttributeError):
+                persisted = None
+        return {
+            "result": "applied" if effective == mode and persisted else "unconfirmed",
+            "effective": effective,
+            "persisted": persisted,
+        }
+
+
 class ConfigManager:
     """Manages configuration persistence and live updates to the daemon."""
 

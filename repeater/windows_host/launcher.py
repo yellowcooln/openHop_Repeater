@@ -73,10 +73,17 @@ def _generation(command, stop, service) -> int:
     # One pipe writer: closing it also stops the worker on unexpected owner exit.
     context = service.readiness() if service is not None else nullcontext(None)
     with context as ready:
-        options = {}
+        env = os.environ.copy()
+        # Never let inherited desktop environment select a service operator.
+        env.pop("OPENHOP_OPERATOR_SID", None)
+        env.pop("OPENHOP_WORKER_READY", None)
+        options = {"env": env}
         if ready is not None:
+            env["OPENHOP_WORKER_READY"] = ready.name
+            if service.options.operator_sid:
+                env["OPENHOP_OPERATOR_SID"] = service.options.operator_sid
             options = {
-                "env": dict(os.environ, OPENHOP_WORKER_READY=ready.name),
+                "env": env,
                 "stdout": subprocess.DEVNULL,
                 "stderr": subprocess.DEVNULL,
             }

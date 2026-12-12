@@ -88,6 +88,7 @@ class RepeaterService(win32serviceutil.ServiceFramework):
 def main():
     parser = argparse.ArgumentParser(description="Windows service entry point (SCM only)")
     parser.add_argument("--data-dir")
+    parser.add_argument("--operator-sid", help="Windows account allowed to use the local tray")
     parser.add_argument("--service-name", default=RepeaterService._svc_name_)
     parser.set_defaults(log_level=None)
     args = parser.parse_args()
