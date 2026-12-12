@@ -21,6 +21,7 @@ import psutil
 import win32service as scm
 import yaml
 
+from repeater.windows_host.desktop import Host
 from repeater.windows_host.pipe import Client, current_sid
 
 NAME = "OpenHopDevHost"
@@ -73,7 +74,7 @@ def assert_owner(service, process):
 
 
 def stop(service):
-    scm.ControlService(service, scm.SERVICE_CONTROL_STOP)
+    assert Host(DATA, NAME).action("stop").stopped
     stopped = wait(service, scm.SERVICE_STOPPED)
     assert stopped["Win32ExitCode"] == 0 and listener() is None
     dbs = list((DATA / "storage").rglob("*.db"))
@@ -94,6 +95,7 @@ def exercise(service):
     assert_owner(service, worker)
     assert get("/api/needs_setup")["needs_setup"]
     client = Client(DATA, NAME)
+    host = Host(DATA, NAME)
     assert client.ask()["snapshot"]["setup"] and client.pid == worker.pid
     assert client.ask("stop")["result"] == "denied"
     assert client.ask("restart")["result"] == "denied"
@@ -133,7 +135,8 @@ def exercise(service):
         assert scm.QueryServiceStatusEx(service)["ProcessId"] == first["ProcessId"]
         for cycle in range(2):
             if cycle:
-                scm.StartService(service, None)
+                assert host.status().stopped
+                assert host.action("start").mode == "monitor"
                 wait(service, scm.SERVICE_RUNNING)
             assert_owner(service, listener())
             assert not get("/api/needs_setup")["needs_setup"]
@@ -159,7 +162,20 @@ def exercise(service):
                 )
             else:
                 assert snapshot["mode"] == "monitor"
-                print("Monitor retained after SCM stop/start", flush=True)
+                assert host.web_address() == "http://127.0.0.1:8000/"
+                assert host.action("exit", host.status()).mode == "monitor"
+                assert listener().pid == client.pid
+                assert host.action("restart").mode == "monitor"
+                assert listener().pid != client.pid
+                assert_owner(service, listener())
+                assert (
+                    get("/api/stats", token=get("/auth/login", credentials)["token"])["public_key"]
+                    == public
+                )
+                print(
+                    "Tray service start, exit without stop, SCM restart and retained mode OK",
+                    flush=True,
+                )
             assert stats["public_key"] == public
             assert stats["modem_disconnected"] == ["modem_tcp"]
             assert (
