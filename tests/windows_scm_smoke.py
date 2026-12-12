@@ -145,6 +145,12 @@ def exercise(service):
             snapshot = client.ask()["snapshot"]
             assert client.pid == listener().pid and snapshot["link"] == "TCP disconnected"
             assert snapshot["name"] == "Windows Service Lab"
+            deadline = time.monotonic() + 12
+            while snapshot["traffic"] is None and time.monotonic() < deadline:
+                time.sleep(0.2)
+                snapshot = client.ask()["snapshot"]
+            assert snapshot["traffic"] == [0, 0]
+            print("Dedicated service reported empty history over local IPC", flush=True)
             if not cycle:
                 generation = client.pid
                 assert get("/api/set_mode", {"mode": "no_tx"}, token=token)["persisted"]

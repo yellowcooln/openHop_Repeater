@@ -48,8 +48,14 @@ and stop rights. Do not run the tray as administrator to work around a denial.
   The menu confirms leaving No TX. A stale selection is rejected if the current
   mode has changed. The engine can apply a mode even if it cannot save it. Check
   the WebUI before restarting after a save warning.
-- A disconnected modem is not a stopped host. The rolling traffic readout is
-  not connected yet; unavailable is not a zero count.
+- A disconnected modem is not a stopped host. **Last 24h** counts decoded
+  radio receptions (including duplicates) and each confirmed outgoing send,
+  not recipient acknowledgements or logical packet rows. A failed local send
+  counts as neither. The engine keeps one-second totals in its existing SQLite
+  database and refreshes the tray cache every five seconds, independent of
+  WebUI clients and RRD. Normal shutdown flushes pending counts; a crash can
+  lose unflushed samples. Missing or stale readings show **unavailable**. So
+  does old, ambiguous packet history until it ages out of the window.
 - If startup fails, check port 8000, the operator account and the host's access
   to the private data directory. If data is damaged, preserve it and recover the
   original identity and configuration. Do not delete the directory to retry.

@@ -7,7 +7,7 @@ from repeater.config_manager import OPERATING_MODES, change_operating_mode, effe
 from repeater.windows_host.tray import TraySnapshot
 
 
-def _snapshot(daemon) -> TraySnapshot:
+def _snapshot(daemon, traffic) -> TraySnapshot:
     config = daemon.config
     links = modem_links(config, daemon.radio)
     kinds = {kind for _, kind, _ in links}
@@ -21,11 +21,13 @@ def _snapshot(daemon) -> TraySnapshot:
         mode=effective_mode(daemon),
         link=link if labels else "No modem",
         disconnected=down,
+        traffic=traffic.read() if traffic is not None else None,
     )
 
 
 class EngineControl:
-    def __init__(self, daemon, *, service: bool, stop=None):
+    def __init__(self, daemon, *, service: bool, stop=None, traffic=None):
+        self.traffic = traffic
         self.stop = stop
         self.daemon = daemon
         self.service = service
@@ -41,7 +43,7 @@ class EngineControl:
             if request == "restart" and self.daemon.request_restart():
                 return {"result": "accepted"}
         if request == "status":
-            snap = TraySnapshot(setup=True) if self.setup else _snapshot(self.daemon)
+            snap = TraySnapshot(setup=True) if self.setup else _snapshot(self.daemon, self.traffic)
             return {"result": "ok", "snapshot": asdict(snap), "service": self.service}
         parts = request.split(":")
         if (

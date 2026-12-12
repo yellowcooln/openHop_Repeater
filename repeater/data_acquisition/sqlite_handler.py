@@ -756,6 +756,58 @@ class SQLiteHandler:
             self._local.conn = conn
         return conn
 
+    def radio_traffic(
+        self,
+        samples: list[tuple[int, int, int]],
+        *,
+        now: int,
+        started_at: float | None = None,
+        incomplete: bool = False,
+    ) -> tuple[int, int] | None:
+        """Commit one batch and read the last 86,400 seconds in the same transaction.
+
+        Opt-in only. A physical event contributes to one sparse second, not a
+        packet-history row: an injected packet can reach several radios, none,
+        or come back through the local router without any radio reception.
+        """
+        with self._connect() as conn:
+            if not conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='radio_traffic'"
+            ).fetchone():
+                # Keep an expiring gap marker across restarts. Historical packet
+                # rows cannot distinguish a failed injection from an unlabelled RX.
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    "CREATE TABLE radio_traffic (bucket INTEGER PRIMARY KEY, "
+                    "rx INTEGER NOT NULL CHECK(rx >= 0), tx INTEGER NOT NULL CHECK(tx >= 0), "
+                    "incomplete INTEGER NOT NULL DEFAULT 0)"
+                )
+                conn.execute(
+                    "INSERT INTO radio_traffic(bucket, rx, tx, incomplete) "
+                    "SELECT CAST(timestamp AS INTEGER), 0, 0, 1 FROM packets "
+                    "WHERE timestamp < ? ORDER BY timestamp DESC LIMIT 1",
+                    (started_at if started_at is not None else now + 1,),
+                )
+            conn.executemany(
+                "INSERT INTO radio_traffic(bucket, rx, tx) VALUES (?, ?, ?) "
+                "ON CONFLICT(bucket) DO UPDATE SET rx=rx+excluded.rx, tx=tx+excluded.tx",
+                samples,
+            )
+            if incomplete:
+                conn.execute(
+                    "INSERT INTO radio_traffic VALUES (?, 0, 0, 1) "
+                    "ON CONFLICT(bucket) DO UPDATE SET incomplete=1",
+                    (now,),
+                )
+            cutoff = now - 86_400
+            conn.execute("DELETE FROM radio_traffic WHERE bucket <= ?", (cutoff,))
+            rx, tx, gap = conn.execute(
+                "SELECT COALESCE(SUM(rx), 0), COALESCE(SUM(tx), 0), MAX(incomplete) "
+                "FROM radio_traffic WHERE bucket <= ?",
+                (now,),
+            ).fetchone()
+            return None if gap else (rx, tx)
+
     def store_usage_buckets(self, buckets: list) -> None:
         """Add a batch of minute deltas atomically; callers must not replay batches."""
         rows = [

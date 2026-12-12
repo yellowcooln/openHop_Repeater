@@ -81,7 +81,10 @@ class Host:
             return TraySnapshot(stopped=True)
         if result.get("result") != "ok" or result.get("service") != bool(self.service):
             return None
-        return TraySnapshot(**result["snapshot"])
+        state = result["snapshot"]
+        if state.get("traffic") is not None:
+            state["traffic"] = tuple(state["traffic"])
+        return TraySnapshot(**state)
 
     def web_address(self):
         snapshot = self.status()

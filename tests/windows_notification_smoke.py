@@ -57,13 +57,16 @@ def test_native_notification_area(tmp_path):
 
 def test_desktop_lifetime_and_modes(tmp_path):
     import secrets
+    import time
 
     import pytest
     import yaml
 
     from repeater.config_manager import ConfigManager
+    from repeater.data_acquisition.sqlite_handler import SQLiteHandler
     from repeater.windows_host.desktop import Host, OperationError, _perform
     from repeater.windows_host.paths import load_host_config
+    from repeater.windows_host.tray import presentation
 
     assert not ctypes.windll.shell32.IsUserAnAdmin()
     root = tmp_path / "Real tray owned node"
@@ -73,7 +76,24 @@ def test_desktop_lifetime_and_modes(tmp_path):
     initial["setup_completed"] = True
     initial["repeater"]["mode"] = "no_tx"
     assert ConfigManager(str(path), initial).save_to_file()
+    # Seed recorded counts only before launch, never as the tray or alongside a worker.
+    now = int(time.time())
+    db = SQLiteHandler(root / "storage")
+    assert db.radio_traffic([(now - 10, 7, 3)], now=now) == (7, 3)
+    db._connect().close()
     host = Host(root)
+
+    def history():
+        deadline = time.monotonic() + 12
+        while time.monotonic() < deadline:
+            status = host.status()
+            if status and status.traffic is not None:
+                assert status.traffic == (7, 3)
+                assert "Last 24h   RX 7   TX 3" in presentation(status)[1]
+                return status
+            time.sleep(0.2)
+        raise TimeoutError("No history from installed engine")
+
     assert host.status().stopped
     with pytest.raises(OperationError):
         host.web_address()
@@ -81,6 +101,7 @@ def test_desktop_lifetime_and_modes(tmp_path):
         current = host.action("start")
         first = host.client.pid
         assert current.mode == "no_tx" and current.link == "No modem"
+        current = history()
         opened = []
         assert _perform(host, "open", None, opened.append) == current
         assert opened == ["http://127.0.0.1:8000/"]
@@ -89,6 +110,8 @@ def test_desktop_lifetime_and_modes(tmp_path):
         assert host.client.pid == first
         assert host.action("restart").mode == "monitor"
         assert host.client.pid != first
+        assert history().mode == "monitor"
+        print("Loopback browser callback and recorded RX/TX verified across worker restart")
         assert host.action("stop").stopped
         assert host.action("start").mode == "monitor"
         assert host.action("exit").stopped

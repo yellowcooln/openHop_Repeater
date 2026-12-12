@@ -163,3 +163,24 @@ def test_observed_disk_state_unknown_after_read_failure(daemon, monkeypatch):
         "result": "unconfirmed",
         "persisted": None,
     }
+
+
+def test_cached_traffic_is_reported_without_scanning_history(daemon, tmp_path, monkeypatch):
+    from repeater.data_acquisition.radio_traffic import RadioTraffic
+    from repeater.data_acquisition.sqlite_handler import SQLiteHandler
+
+    db = SQLiteHandler(tmp_path)
+    monitor = RadioTraffic(db)
+    host = EngineControl(daemon, service=False, traffic=monitor)
+    assert host("status")["snapshot"]["traffic"] is None
+    monitor._received(None, None, {})
+    monitor._sent(None)
+    monitor._sent(None)
+    monitor._refresh()
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("A status poll must never query SQLite")
+
+    monkeypatch.setattr(db, "radio_traffic", forbidden)
+    for _ in range(3):
+        assert json.loads(json.dumps(host("status")))["snapshot"]["traffic"] == [1, 2]

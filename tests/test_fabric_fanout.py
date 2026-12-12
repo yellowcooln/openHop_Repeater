@@ -997,3 +997,47 @@ async def test_multi_ack_redundancy_copies_are_recorded_per_radio():
         radio_id for radio_id, _ in rig.sent_packets
     )
     assert all(row["success"] for row in egress)
+
+
+@pytest.mark.asyncio
+async def test_traffic_observes_dispatcher_receives_and_confirmed_egresses(tmp_path):
+    from repeater.data_acquisition.radio_traffic import RadioTraffic
+    from repeater.data_acquisition.sqlite_handler import SQLiteHandler
+
+    rig = _Rig({"origin_tx": "all"})
+    db = SQLiteHandler(tmp_path)
+    monitor = RadioTraffic(db)
+    with monitor.observe(rig.dispatcher):
+        # The ingress hook runs after decoding and before Core's duplicate filter.
+        raw = _direct(path=b"").write_to()
+        for _ in range(2):
+            await rig.dispatcher._process_received_packet(raw, rssi=-70, snr=3, rx_radio_id="link")
+        await rig.dispatcher._process_received_packet(b"", rssi=-70, snr=3)
+        assert await rig.handler(_flood(), {}, local_transmission=True)
+        rig.link.fail = True
+        assert await rig.handler(_flood(payload=b"\x12\x34"), {}, local_transmission=True)
+        rig.local.fail = True
+        assert not await rig.handler(_flood(payload=b"\x56\x78"), {}, local_transmission=True)
+        assert rig.air.order == ["local", "link", "local"]
+    assert db.radio_traffic([], now=int(time.time())) == (2, 3)
+    assert rig.dispatcher.packet_sent_callback is None
+
+
+@pytest.mark.asyncio
+async def test_traffic_counts_one_ingress_and_both_confirmed_repeats(tmp_path):
+    from repeater.data_acquisition.radio_traffic import RadioTraffic
+    from repeater.data_acquisition.sqlite_handler import SQLiteHandler
+
+    rig = _Rig({"repeat_on_ingress": True})
+    db = SQLiteHandler(tmp_path)
+    monitor = RadioTraffic(db)
+
+    async def forward(packet):
+        await rig.handler(packet, _rx("local"))
+
+    rig.dispatcher.register_fallback_handler(forward)
+    with monitor.observe(rig.dispatcher):
+        raw = _flood(path=bytes([0x21])).write_to()
+        await rig.dispatcher._process_received_packet(raw, rssi=-75, snr=4, rx_radio_id="local")
+    assert rig.air.order == ["link", "local"]
+    assert db.radio_traffic([], now=int(time.time())) == (1, 2)

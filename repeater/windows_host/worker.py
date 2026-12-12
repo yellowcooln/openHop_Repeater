@@ -56,6 +56,7 @@ async def run_worker(daemon) -> int:
 
         def ready():
             if os.name == "nt":
+                from repeater.data_acquisition.radio_traffic import RadioTraffic
                 from repeater.windows_host.control import EngineControl
                 from repeater.windows_host.pipe import serve
 
@@ -64,7 +65,11 @@ async def run_worker(daemon) -> int:
                     loop.call_soon_threadsafe(loop.call_later, 0.25, shutdown)
 
                 operator = os.environ.pop("OPENHOP_OPERATOR_SID", None) if service else None
-                dispatch = EngineControl(daemon, service=service, stop=stop)
+                traffic = None
+                if daemon.config.get("setup_completed"):
+                    traffic = RadioTraffic(daemon._get_sqlite_handler())
+                    resources.enter_context(traffic.observe(daemon.dispatcher))
+                dispatch = EngineControl(daemon, service=service, stop=stop, traffic=traffic)
                 resources.enter_context(
                     serve(Path(daemon.config_path).parent, dispatch, operator=operator)
                 )
