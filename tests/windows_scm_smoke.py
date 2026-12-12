@@ -12,6 +12,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from urllib.error import URLError
@@ -80,11 +81,21 @@ def stop(service):
     dbs = list((DATA / "storage").rglob("*.db"))
     assert dbs
     for database in dbs:
-        connection = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)
-        try:
-            assert connection.execute("PRAGMA quick_check").fetchone() == ("ok",)
-        finally:
-            connection.close()
+        # Even mode=ro can create WAL/SHM sidecars owned by this elevated
+        # test account. The service only has OWNER RIGHTS in its storage
+        # directory. Inspect a private stopped snapshot, including pending WAL
+        # frames; let SQLite rebuild the transient WAL index on the copy.
+        with tempfile.TemporaryDirectory() as folder:
+            snapshot = Path(folder) / database.name
+            shutil.copyfile(database, snapshot)
+            wal = database.with_name(database.name + "-wal")
+            if wal.exists():
+                shutil.copyfile(wal, snapshot.with_name(wal.name))
+            connection = sqlite3.connect(snapshot)
+            try:
+                assert connection.execute("PRAGMA quick_check").fetchall() == [("ok",)]
+            finally:
+                connection.close()
     print("SCM stopped cleanly; listener released; SQLite quick_check OK", flush=True)
 
 

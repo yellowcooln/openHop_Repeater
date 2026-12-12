@@ -60,7 +60,17 @@ def test_installed_worker_owns_pipe(tmp_path):
     root = tmp_path / "owned pipe"
     client = pipe.Client(root)
     with running_host(root, tmp_path):
-        reply = client.ask()
+        # HTTP can answer /api/needs_setup before CherryPy.start returns to
+        # the worker's on_ready callback. Wait for pipe creation separately.
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                reply = client.ask()
+                break
+            except FileNotFoundError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.1)
         assert reply["snapshot"]["setup"] and not reply["service"]
         assert client.ask("mode:forward:monitor")["result"] == "denied"
         first = client.pid
