@@ -78,3 +78,26 @@ def test_usb_begin_false_is_not_reported_as_initialized(monkeypatch):
     monkeypatch.setattr("openhop_core.hardware.usb_radio.USBLoRaRadio", UnavailableUSB)
     with pytest.raises(RuntimeError, match="USB modem did not connect"):
         get_radio_for_board({"radio_type": "modem_usb", "modem_usb": {"port": "/dev/missing"}})
+
+
+def test_managed_usb_starts_one_deferred_worker(monkeypatch):
+    driver = pytest.importorskip("openhop_core.hardware.usb_radio")
+    calls = []
+
+    class AbsentUSB:
+        def __init__(self, **kwargs):
+            self.port = kwargs["port"]
+            self._connected_event = Event()
+
+        def begin(self):
+            pytest.fail("managed hosts must not do a blocking initial USB handshake")
+
+        def begin_deferred(self):
+            calls.append(self.port)
+            return True
+
+    monkeypatch.setattr(driver, "USBLoRaRadio", AbsentUSB)
+    config = {"windows_host": {}, "radio_type": "modem_usb", "modem_usb": {"port": "COM128"}}
+    radio = get_radio_for_board(config)
+    assert disconnected_modems(config, radio) == ["modem_usb"]
+    assert calls == ["COM128"]

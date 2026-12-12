@@ -182,7 +182,13 @@ def disconnected_modems(config: dict, radio) -> list[str]:
             connected = False
         elif kind == "modem_tcp":
             sock = getattr(device, "_sock", ...)
-            connected = sock is not None if sock is not ... else None
+            # Core publishes the new socket before authentication and configuration.
+            # During reconnect it is not yet safe to report the modem as ready.
+            connected = (
+                sock is not None and not getattr(device, "_rf_reconnecting", False)
+                if sock is not ...
+                else None
+            )
         else:
             event = getattr(device, "_connected_event", None)
             connected = event.is_set() if event is not None else None
@@ -973,7 +979,15 @@ def get_radio_for_board(board_config: dict):
         )
 
         try:
-            if radio.begin() is False:
+            if "windows_host" in board_config:
+                # Only paired builds with Core's single-owner reconnect worker can
+                # handle a missing device or safely follow a renumbered COM port.
+                start = getattr(radio, "begin_deferred", None)
+                if start is None:
+                    raise RuntimeError("Windows USB requires a Core build with deferred serial support")
+            else:
+                start = radio.begin
+            if start() is False:
                 raise RuntimeError("USB modem did not connect or accept radio configuration")
         except Exception as e:
             raise RuntimeError(f"Failed to initialize modem_usb radio: {e}") from e
