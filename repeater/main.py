@@ -2198,13 +2198,21 @@ class RepeaterDaemon:
         logger.info("Repeater daemon started")
         self._main_task = asyncio.current_task()
 
-        # Register signal handlers for graceful shutdown
         loop = asyncio.get_running_loop()
-        for sig in (signal.SIGTERM, signal.SIGINT):
-            loop.add_signal_handler(
-                sig,
-                functools.partial(self._signal_shutdown, sig, loop),
-            )
+        previous_handlers = {}
+        try:
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                loop.add_signal_handler(sig, functools.partial(self._signal_shutdown, sig, loop))
+        except NotImplementedError:
+            # The Windows proactor has no add_signal_handler. Keep dispatcher
+            # shutdown on its event loop, including console Ctrl+Break.
+            def console_stop(number, frame):
+                loop.call_soon_threadsafe(self._signal_shutdown, signal.Signals(number), loop)
+
+            if threading.current_thread() is threading.main_thread():
+                for sig in (signal.SIGINT, signal.SIGTERM, getattr(signal, "SIGBREAK", None)):
+                    if sig is not None:
+                        previous_handlers[sig] = signal.signal(sig, console_stop)
 
         # Warn if running inside a container (udev rules won't work here)
         if os.path.exists("/.dockerenv") or os.environ.get("container") or self._detect_container():
@@ -2290,7 +2298,11 @@ class RepeaterDaemon:
                 if self.http_server:
                     self.http_server.stop()
         finally:
-            await self._shutdown()
+            try:
+                await self._shutdown()
+            finally:
+                for sig, previous in previous_handlers.items():
+                    signal.signal(sig, previous)
 
 
 def main():
@@ -2298,9 +2310,10 @@ def main():
     import argparse
 
     parser = argparse.ArgumentParser(description="openHop Repeater Daemon")
-    parser.add_argument(
-        "--config",
-        help="Path to config file (default: /etc/openhop_repeater/config.yaml)",
+    inputs = parser.add_mutually_exclusive_group()
+    inputs.add_argument("--config", help="Path to an existing daemon configuration")
+    inputs.add_argument(
+        "--data-dir", help="Absolute native host data directory (Windows defaults to ProgramData)"
     )
     parser.add_argument(
         "--log-level",
@@ -2315,8 +2328,18 @@ def main():
     # identities) surface as ConfigurationError and exit cleanly with just the
     # message; only unexpected failures get the full traceback.
     try:
-        config = load_config(args.config)
-        config_path = args.config if args.config else "/etc/openhop_repeater/config.yaml"
+        if args.config is None and (sys.platform == "win32" or args.data_dir is not None):
+            from pathlib import Path
+
+            from repeater.windows_host.paths import load_host_config
+
+            path, config = load_host_config(
+                Path(args.data_dir) if args.data_dir is not None else None
+            )
+            config_path = str(path)
+        else:
+            config = load_config(args.config)
+            config_path = args.config if args.config else "/etc/openhop_repeater/config.yaml"
 
         if args.log_level:
             if "logging" not in config:

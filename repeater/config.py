@@ -269,13 +269,18 @@ def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
 
     # Load from file - no defaults, all settings must be in config file
     try:
-        with open(config_path) as f:
+        with open(config_path, encoding="utf-8") as f:
             config = yaml.safe_load(f) or {}
             config = normalize_modem_config(config)
             logger.info(f"Loaded config from {config_path}")
     except Exception as e:
         raise ConfigurationError(f"Failed to load configuration from {config_path}: {e}") from e
 
+    return resolve_config(config, config_path)
+
+
+def resolve_config(config: dict, config_path: str) -> dict:
+    """Resolve runtime defaults after reading and normalizing the persisted document."""
     storage_dir = resolve_storage_dir(config, config_path=config_path)
     if "storage" not in config or not isinstance(config.get("storage"), dict):
         config["storage"] = {}

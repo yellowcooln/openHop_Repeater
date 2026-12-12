@@ -620,7 +620,8 @@ class ConfigManager:
                     allow_unicode=True,
                 )
                 f.flush()
-                if previous is not None:
+                # On Windows the replacement inherits the protected data directory ACL.
+                if previous is not None and os.name == "posix":
                     # A new inode can inherit the directory's default ACL. Remove
                     # attributes absent from the original before restoring mode;
                     # otherwise chmod may make an inherited named reader effective.
