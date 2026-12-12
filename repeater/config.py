@@ -146,7 +146,16 @@ class BaselineCrcCounterRadio:
 
 
 def disconnected_modems(config: dict, radio) -> list[str]:
-    """Return configured USB/TCP modem labels whose live transport is down.
+    """Keep the existing API: only confirmed disconnected modems are flagged."""
+    return [
+        f"{radio_id}: {kind}" if radio_id else kind
+        for radio_id, kind, connected in modem_links(config, radio)
+        if connected is False
+    ]
+
+
+def modem_links(config: dict, radio) -> list[tuple[str, str, bool | None]]:
+    """Return radio ID, canonical transport and live readiness (None means unknown).
 
     Core's TCP modem can begin in deferred-connect mode (begin() returns True),
     so initialization status alone cannot report connectivity. Do not probe the
@@ -167,7 +176,7 @@ def disconnected_modems(config: dict, radio) -> list[str]:
             "": next(iter(radios.values())) if isinstance(radios, dict) and radios else root
         }
 
-    down = []
+    links = []
     for radio_id, entry in configured:
         kind = entry.get("radio_type", config.get("radio_type"))
         if kind == "pymc_tcp":
@@ -192,9 +201,8 @@ def disconnected_modems(config: dict, radio) -> list[str]:
         else:
             event = getattr(device, "_connected_event", None)
             connected = event.is_set() if event is not None else None
-        if connected is False:
-            down.append(f"{radio_id}: {kind}" if radio_id else kind)
-    return down
+        links.append((radio_id, kind, connected))
+    return links
 
 
 def resolve_storage_dir(

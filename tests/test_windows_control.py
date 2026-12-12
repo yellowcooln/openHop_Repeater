@@ -4,6 +4,7 @@ import json
 from types import SimpleNamespace
 
 import pytest
+import yaml
 
 from repeater.config_manager import ConfigManager
 from repeater.windows_host.control import EngineControl
@@ -133,3 +134,32 @@ def test_stale_menu_cannot_resume_tx_during_web_save(daemon, monkeypatch):
         assert web.result()["success"]
         assert local.result()["result"] == "stale"
     assert host("status")["snapshot"]["mode"] == "no_tx"
+
+
+def test_missing_radio_and_lost_runtime_do_not_show_connected(daemon):
+    host = EngineControl(daemon, service=False)
+    daemon.radio = None
+    assert host("status")["snapshot"]["link"] == "TCP unavailable"
+    daemon.config["radios"] = [
+        {"id": "tcp", "radio_type": "modem_tcp"},
+        {"id": "usb", "radio_type": "modem_usb"},
+    ]
+    tcp = SimpleNamespace(_sock=object())
+    daemon.radio = SimpleNamespace(fabric=SimpleNamespace(radios={"tcp": tcp}))
+    assert host("status")["snapshot"]["link"] == "TCP + USB unavailable"
+    tcp._sock = None
+    assert host("status")["snapshot"]["link"] == "TCP + USB disconnected"
+
+
+def test_observed_disk_state_unknown_after_read_failure(daemon, monkeypatch):
+    host = EngineControl(daemon, service=True)
+
+    def unreadable(*args):
+        raise yaml.YAMLError("TEST_PRIVATE")
+
+    monkeypatch.setattr(yaml, "safe_load", unreadable)
+    assert host("mode:forward:no_tx") == {
+        "effective": "no_tx",
+        "result": "unconfirmed",
+        "persisted": None,
+    }

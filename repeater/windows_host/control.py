@@ -2,21 +2,20 @@
 
 from dataclasses import asdict
 
-from repeater.config import disconnected_modems
+from repeater.config import modem_links
 from repeater.config_manager import OPERATING_MODES, change_operating_mode, effective_mode
 from repeater.windows_host.tray import TraySnapshot
 
 
 def _snapshot(daemon) -> TraySnapshot:
     config = daemon.config
-    boards = config.get("radios") or [config]
-    kinds = {entry.get("radio_type", config.get("radio_type")) for entry in boards}
-    labels = []
-    for kind, label in (("tcp", "TCP"), ("usb", "USB")):
-        if kinds.intersection({"modem_" + kind, "pymc_" + kind}):
-            labels.append(label)
-    down = bool(disconnected_modems(config, daemon.radio))
-    link = " + ".join(labels) + (" disconnected" if down else " connected")
+    links = modem_links(config, daemon.radio)
+    kinds = {kind for _, kind, _ in links}
+    labels = [name for kind, name in (("modem_tcp", "TCP"), ("modem_usb", "USB")) if kind in kinds]
+    down = any(connected is False for _, _, connected in links)
+    unknown = any(connected is None for _, _, connected in links)
+    suffix = " disconnected" if down else " unavailable" if unknown else " connected"
+    link = " + ".join(labels) + suffix
     return TraySnapshot(
         name=str(config.get("repeater", {}).get("node_name", ""))[:128].replace("\x00", ""),
         mode=effective_mode(daemon),
