@@ -2193,8 +2193,8 @@ class RepeaterDaemon:
             pass
         return os.path.exists("/run/host/container-manager")
 
-    async def run(self):
-
+    async def run(self, *, on_ready=None):
+        """Notify a managed host only after its own HTTP listener has started."""
         logger.info("Repeater daemon started")
         self._main_task = asyncio.current_task()
 
@@ -2270,7 +2270,14 @@ class RepeaterDaemon:
                 try:
                     self.http_server.start()
                 except Exception as e:
+                    if on_ready is not None:
+                        raise
                     logger.error(f"Failed to start HTTP server: {e}")
+                else:
+                    if on_ready is not None:
+                        on_ready()
+            elif on_ready is not None:
+                raise ConfigurationError("The managed host requires an enabled WebUI")
             else:
                 logger.info("HTTP server startup skipped (http.enabled=false)")
 

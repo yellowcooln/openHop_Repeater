@@ -8,6 +8,19 @@ import threading
 from repeater.windows_host.launcher import RESTART
 
 
+def _notify_owner() -> None:
+    name = os.environ.pop("OPENHOP_WORKER_READY", None)
+    if name is not None:
+        import win32con
+        import win32event
+
+        event = win32event.OpenEvent(win32con.EVENT_MODIFY_STATE, False, name)
+        try:
+            win32event.SetEvent(event)
+        finally:
+            event.Close()
+
+
 async def run_worker(daemon) -> int:
     loop = asyncio.get_running_loop()
     restarting = threading.Event()
@@ -36,7 +49,7 @@ async def run_worker(daemon) -> int:
 
     daemon.request_restart = request_restart
     threading.Thread(target=watch_owner, daemon=True, name="host-owner").start()
-    await daemon.run()
+    await daemon.run(on_ready=_notify_owner)
     return RESTART if restarting.is_set() else 0
 
 
